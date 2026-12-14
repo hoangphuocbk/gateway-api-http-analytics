@@ -1,0 +1,383 @@
+# Reference Vector agent (DaemonSet) for Kong + Kgateway access logs.
+# Validated with Vector 0.63 (uses uuid_v7 and parse_regex).
+#
+# Pod contract (required):
+#   gateway-analytics: "true"              -> selected by the source
+#   gateway-type: "kgateway" | "kong"      -> parser selection
+#   gateway-name: "<logical gateway>"      -> dashboard grouping
+#
+# The source only reads labels; it does not parse gateway logs. All
+# gateway-specific parsing and normalization happens once, in the `normalize`
+# transform, so Kafka and ClickHouse see one schema.
+#
+# Validation policy:
+#   - Parsing failures, invalid timestamps, invalid/out-of-range numeric fields,
+#     missing gateway-name labels, and unknown gateway types go to the DLQ with
+#     `dlq_reason` and the raw line in `dlq_raw`.
+#   - String fields are capped before Kafka/ClickHouse to limit cardinality,
+#     compression amplification, and attacker-controlled payload cost.
+#   - ClickHouse Kafka table settings and the detail key must stay in sync with
+#     this payload (see sql/01_schema.sql).
+#
+# Replace cluster/region/environment/topics/brokers for each deployment (inject
+# from Helm/deployment values rather than editing a shared file by hand). TLS/SASL
+# is intentionally shown as a commented production block instead of a
+# placeholder credential.
+#
+# Client IP trust: downstream_remote_address/remote_addr is the immediate peer.
+# If proxies sit in front of the gateway, configure trusted proxy hops/real-IP
+# handling at the gateway or replace the xff_first fallback below with an
+# explicit trusted-proxy algorithm. Never treat xff_first as authoritative for
+# abuse blocking.
+
+data_dir: /var/lib/vector
+
+sources:
+  gateway_logs:
+    type: kubernetes_logs
+    extra_label_selector: "gateway-analytics=true"
+    # Decide intentionally per deployment: beginning replays existing logs for
+    # selected pods on first start; end avoids historical backfill but can miss
+    # lines during rollout. Checkpointed files resume from their checkpoint.
+    read_from: beginning
+    # Long user agents / referers can exceed the 32 KiB default.
+    max_line_bytes: 131072
+    timezone: UTC
+
+transforms:
+  normalize:
+    type: remap
+    inputs: [gateway_logs]
+    source: |
+      labels = .kubernetes.pod_labels
+      raw = to_string(.message) ?? ""
+      ns = to_string(.kubernetes.pod_namespace) ?? ""
+      pod = to_string(.kubernetes.pod_name) ?? ""
+      pod_uid = to_string(.kubernetes.pod_uid) ?? ""
+      container = to_string(.kubernetes.container_name) ?? ""
+      gateway_type = to_string(labels."gateway-type") ?? ""
+      gateway_name = to_string(labels."gateway-name") ?? ""
+
+      . = {}
+      .event_id = uuid_v7()
+      .schema_version = 1
+      .gateway_type = gateway_type
+      .cluster = "prod-us"
+      .region = "us-east-1"
+      .environment = "prod"
+      .namespace = ns
+      .gateway_name = gateway_name
+      .pod_name = pod
+      .pod_uid = pod_uid
+      .container = container
+      .route = ""
+      .service = ""
+      .method = ""
+      .authority = ""
+      .path = ""
+      .protocol = ""
+      .status = 0
+      .bytes_sent = 0
+      .bytes_received = null
+      .duration_ms = null
+      .upstream_ms = null
+      .response_flags = ""
+      .response_code_details = ""
+      .request_id = ""
+      .user_agent = ""
+      .referer = ""
+      .client_ip = null
+      .client_ip_source = "unknown"
+      .x_forwarded_for = ""
+      .upstream_cluster = ""
+      .upstream_host = ""
+      .event_time = null
+
+      if gateway_type == "kgateway" {
+        parsed = parse_json(raw) ?? null
+        if !is_object(parsed) {
+          .dlq_reason = "invalid_json"
+          .dlq_raw = raw
+        } else {
+          start = strip_whitespace(to_string(parsed.start_time) ?? "")
+          ts = parse_timestamp(start, "%+") ?? null
+          if ts == null {
+            .dlq_reason = "invalid_start_time"
+            .dlq_raw = raw
+          } else {
+            .event_time = ts
+            .method = to_string(parsed.method) ?? ""
+            raw_path = to_string(parsed.path) ?? ""
+            .path = split(raw_path, "?")[0]
+            .protocol = to_string(parsed.protocol) ?? ""
+
+            status_val = to_int(strip_whitespace(to_string(parsed.response_code) ?? "")) ?? -1
+            if status_val < 100 || status_val > 599 {
+              .dlq_reason = "invalid_status"
+              .dlq_raw = raw
+            } else {
+              .status = status_val
+            }
+
+            bs = strip_whitespace(to_string(parsed.bytes_sent) ?? "")
+            if bs != "" && bs != "-" {
+              bs_val = to_int(bs) ?? -1
+              if bs_val < 0 {
+                if !exists(.dlq_reason) {
+                  .dlq_reason = "invalid_bytes_sent"
+                  .dlq_raw = raw
+                }
+              } else {
+                .bytes_sent = bs_val
+              }
+            }
+
+            .authority = to_string(parsed.authority) ?? ""
+            .route = to_string(parsed.route_name) ?? ""
+            .service = to_string(parsed.backendCluster) ?? ""
+            .upstream_cluster = to_string(parsed.backendCluster) ?? ""
+            .upstream_host = to_string(parsed.backendHost) ?? ""
+            .request_id = to_string(parsed.request_id) ?? ""
+            .response_code_details = to_string(parsed.response_code_details) ?? ""
+            .user_agent = to_string(parsed.user_agent) ?? ""
+            .referer = to_string(parsed.referer) ?? ""
+            flags = to_string(parsed.response_flags) ?? ""
+            .response_flags = if flags == "-" { "" } else { flags }
+
+            br = strip_whitespace(to_string(parsed.bytes_received) ?? "")
+            if br != "" && br != "-" {
+              br_val = to_int(br) ?? -1
+              if br_val < 0 {
+                if !exists(.dlq_reason) {
+                  .dlq_reason = "invalid_bytes_received"
+                  .dlq_raw = raw
+                }
+              } else {
+                .bytes_received = br_val
+              }
+            }
+
+            d = strip_whitespace(to_string(parsed.total_duration) ?? "")
+            if d != "" && d != "-" {
+              d_val = to_int(d) ?? -1
+              if d_val < 0 || d_val > 4294967295 {
+                if !exists(.dlq_reason) {
+                  .dlq_reason = "invalid_duration_ms"
+                  .dlq_raw = raw
+                }
+              } else {
+                .duration_ms = d_val
+              }
+            }
+
+            u = strip_whitespace(to_string(parsed.resp_backend_service_time) ?? "")
+            if u != "" && u != "-" {
+              u_val = to_int(u) ?? -1
+              if u_val < 0 || u_val > 4294967295 {
+                if !exists(.dlq_reason) {
+                  .dlq_reason = "invalid_upstream_ms"
+                  .dlq_raw = raw
+                }
+              } else {
+                .upstream_ms = u_val
+              }
+            }
+
+            xff = to_string(parsed.req_x_forwarded_for) ?? ""
+            .x_forwarded_for = xff
+            remote = strip_whitespace(to_string(parsed.downstream_remote_address) ?? "")
+            if remote != "" && (is_ipv4(remote) || is_ipv6(remote)) {
+              .client_ip = remote
+              .client_ip_source = "remote_addr"
+            } else if xff != "" && xff != "-" {
+              parts = split(xff, ",")
+              first = strip_whitespace(to_string(parts[0]))
+              if is_ipv4(first) || is_ipv6(first) {
+                .client_ip = first
+                .client_ip_source = "xff_first"
+              }
+            }
+          }
+        }
+      } else if gateway_type == "kong" {
+        parsed = parse_regex(raw, r'^(?P<remote_addr>\S+) \S+ \S+ \[(?P<time_local>[^\]]+)\] "(?P<request>(?:\\.|[^"\\])*)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-) "(?P<referer>(?:\\.|[^"\\])*)" "(?P<user_agent>(?:\\.|[^"\\])*)"(?: "(?P<xff>(?:\\.|[^"\\])*)")?$') ?? null
+        if !is_object(parsed) {
+          .dlq_reason = "invalid_nginx_combined"
+          .dlq_raw = raw
+        } else {
+          time_local = to_string(parsed.time_local)
+          ts = parse_timestamp(time_local, "%d/%b/%Y:%H:%M:%S %z") ?? null
+          if ts == null {
+            .dlq_reason = "invalid_time_local"
+            .dlq_raw = raw
+          } else {
+            request = strip_whitespace(to_string(parsed.request))
+            req = parse_regex(request, r'^(?P<method>[A-Z]+) (?P<target>\S+)(?: (?P<protocol>HTTP/\S+))?$') ?? null
+            if !is_object(req) {
+              .dlq_reason = "invalid_request_line"
+              .dlq_raw = raw
+            } else {
+              .event_time = ts
+              .method = to_string(req.method)
+              target = to_string(req.target)
+              .path = split(target, "?")[0]
+              .protocol = to_string(req.protocol)
+
+              status_val = to_int(strip_whitespace(to_string(parsed.status))) ?? -1
+              if status_val < 100 || status_val > 599 {
+                .dlq_reason = "invalid_status"
+                .dlq_raw = raw
+              } else {
+                .status = status_val
+              }
+
+              bbs = strip_whitespace(to_string(parsed.body_bytes_sent))
+              if bbs != "" && bbs != "-" {
+                bbs_val = to_int(bbs) ?? -1
+                if bbs_val < 0 {
+                  if !exists(.dlq_reason) {
+                    .dlq_reason = "invalid_bytes_sent"
+                    .dlq_raw = raw
+                  }
+                } else {
+                  .bytes_sent = bbs_val
+                }
+              }
+
+              ua = to_string(parsed.user_agent)
+              .user_agent = if ua == "-" { "" } else { ua }
+              ref = to_string(parsed.referer)
+              .referer = if ref == "-" { "" } else { ref }
+              .authority = ""
+              xff = to_string(parsed.xff)
+              .x_forwarded_for = xff
+              remote = strip_whitespace(to_string(parsed.remote_addr))
+              if remote != "" && (is_ipv4(remote) || is_ipv6(remote)) {
+                .client_ip = remote
+                .client_ip_source = "remote_addr"
+              } else if xff != "" && xff != "-" {
+                parts = split(xff, ",")
+                first = strip_whitespace(to_string(parts[0]))
+                if is_ipv4(first) || is_ipv6(first) {
+                  .client_ip = first
+                  .client_ip_source = "xff_first"
+                }
+              }
+            }
+          }
+        }
+      } else {
+        .dlq_reason = "unknown_gateway_type"
+        .dlq_raw = raw
+      }
+
+      if !exists(.dlq_reason) {
+        if gateway_name == "" {
+          .dlq_reason = "missing_gateway_name"
+          .dlq_raw = raw
+        }
+      }
+
+      # Cap attacker-influenced / unbounded string fields before Kafka and
+      # ClickHouse. Keep these limits aligned with the event contract.
+      if !exists(.dlq_reason) {
+        path_s = to_string(.path)
+        if length(path_s) > 8192 { .path = truncate(path_s, 8192) }
+        authority_s = to_string(.authority)
+        if length(authority_s) > 2048 { .authority = truncate(authority_s, 2048) }
+        user_agent_s = to_string(.user_agent)
+        if length(user_agent_s) > 2048 { .user_agent = truncate(user_agent_s, 2048) }
+        # A referer can contain query strings/tokens. Keep the referrer origin
+        # and path, but drop its query and fragment.
+        referer_s = to_string(.referer)
+        referer_s = replace(referer_s, r'\?.*$', "")
+        referer_s = replace(referer_s, r'#.*$', "")
+        .referer = if length(referer_s) > 8192 { truncate(referer_s, 8192) } else { referer_s }
+        request_id_s = to_string(.request_id)
+        if length(request_id_s) > 256 { .request_id = truncate(request_id_s, 256) }
+        xff_s = to_string(.x_forwarded_for)
+        if length(xff_s) > 8192 { .x_forwarded_for = truncate(xff_s, 8192) }
+        upstream_host_s = to_string(.upstream_host)
+        if length(upstream_host_s) > 512 { .upstream_host = truncate(upstream_host_s, 512) }
+        response_code_details_s = to_string(.response_code_details)
+        if length(response_code_details_s) > 4096 { .response_code_details = truncate(response_code_details_s, 4096) }
+        route_s = to_string(.route)
+        if length(route_s) > 1024 { .route = truncate(route_s, 1024) }
+        service_s = to_string(.service)
+        if length(service_s) > 1024 { .service = truncate(service_s, 1024) }
+        gateway_name_s = to_string(.gateway_name)
+        if length(gateway_name_s) > 256 { .gateway_name = truncate(gateway_name_s, 256) }
+        method_s = to_string(.method)
+        if length(method_s) > 32 { .method = truncate(method_s, 32) }
+        protocol_s = to_string(.protocol)
+        if length(protocol_s) > 32 { .protocol = truncate(protocol_s, 32) }
+        response_flags_s = to_string(.response_flags)
+        if length(response_flags_s) > 128 { .response_flags = truncate(response_flags_s, 128) }
+        upstream_cluster_s = to_string(.upstream_cluster)
+        if length(upstream_cluster_s) > 1024 { .upstream_cluster = truncate(upstream_cluster_s, 1024) }
+      }
+
+  split:
+    type: route
+    inputs: [normalize]
+    reroute_unmatched: false
+    route:
+      valid:
+        type: vrl
+        source: '!exists(.dlq_reason)'
+      dlq:
+        type: vrl
+        source: 'exists(.dlq_reason)'
+
+sinks:
+  kafka_events:
+    type: kafka
+    inputs: [split.valid]
+    bootstrap_servers: "kafka-0.kafka:9092,kafka-1.kafka:9092,kafka-2.kafka:9092"
+    topic: gateway.http.events.v1
+    key_field: event_id
+    compression: zstd
+    encoding:
+      codec: json
+    buffer:
+      type: disk
+      max_size: 10737418240
+      when_full: block
+    batch:
+      max_events: 1000
+      timeout_secs: 1
+    librdkafka_options:
+      "enable.idempotence": "true"
+      "acks": "all"
+    # Production: terminate TLS and authenticate. Keep credentials in secrets
+    # injected by the deployment, not in this file.
+    # tls:
+    #   enabled: true
+    #   ca_file: /etc/vector/kafka/ca.pem
+    # sasl:
+    #   enabled: true
+    #   mechanism: SCRAM-SHA-512
+    #   username: <from-secret>
+    #   password: <from-secret>
+
+  kafka_dlq:
+    type: kafka
+    inputs: [split.dlq]
+    bootstrap_servers: "kafka-0.kafka:9092,kafka-1.kafka:9092,kafka-2.kafka:9092"
+    topic: gateway.http.events.dlq.v1
+    key_field: event_id
+    compression: zstd
+    encoding:
+      codec: json
+    buffer:
+      type: disk
+      max_size: 1073741824
+      when_full: block
+    batch:
+      max_events: 500
+      timeout_secs: 5
+    librdkafka_options:
+      "enable.idempotence": "true"
+      "acks": "all"
+    # DLQ contains raw log lines (potentially PII): restrict ACLs, use a short
+    # retention, and alert on non-zero DLQ volume.

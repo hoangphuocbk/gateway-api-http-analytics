@@ -3,22 +3,23 @@
 This document covers the data contract, the decision to unify Kgateway and Kong
 traffic in ClickHouse, and the layout of detail and rollup data. The ClickHouse
 mechanics are in
-[03-clickhouse-configuration.md](03-clickhouse-configuration.md); Vector parsing
+[03-clickhouse-configuration.md](03-clickhouse-configuration.md). Vector parsing
 and validation are in
 [04-vector-configuration.md](04-vector-configuration.md).
 
 ## 1. Decision summary
 
-**The core analytics model is unified.** Kgateway and Kong events are normalized
-by Vector into one canonical event contract, published to Kafka, and loaded into
-one set of ClickHouse tables. `gateway_type` is a dimension, not a table split.
+**The core analytics model is unified.** Vector normalizes Kgateway and Kong
+events into one canonical event contract and publishes them to Kafka. The
+events load into one set of ClickHouse tables. `gateway_type` is a dimension,
+not a table split.
 
 What is **not** unified:
 
-- Parsing is gateway-specific. Kgateway uses its Envoy JSON format; Kong uses
+- Parsing is gateway-specific. Kgateway uses its Envoy JSON format. Kong uses
   combined-log parsing today and is expected to move to a structured profile.
-- Fields that one gateway does not emit are nullable or empty and are exposed
-  through coverage counters. The model does not fabricate values.
+- Fields that one gateway does not emit are nullable or empty. Coverage counters
+  expose these fields. The model does not fabricate values.
 - A future raw or structured archive may be kept per gateway (or per format) if
   compliance, forensic replay, or source-specific fields require it.
 
@@ -30,9 +31,9 @@ The detailed trade-off is in the next section.
 
 | Option | Shape | Strengths | Costs |
 |---|---|---|---|
-| A. Fully separate | Separate topic(s), detail tables, rollup tables, and query surfaces per gateway | Exact per-gateway semantics; independent evolution; no nullable mismatch | Cross-gateway comparisons require unions/joins; duplicate MVs and schema changes; dashboard logic branches per gateway |
-| B. Unified core (chosen) | One canonical event, one Kafka topic family, one detail table, shared rollup tables, `gateway_type` dimension | One query surface; cross-gateway analytics; one retention/backfill model; common dimensions | Missing fields are nullable/empty; source-specific diagnostics must be added carefully; gateway differences must be explicit in dashboards |
-| C. Unified core + separate raw/extension | Unified analytics tables plus an optional per-gateway raw/extension table or archive | Keeps the query surface simple while preserving source-specific fidelity | More storage/pipelines; possible data drift between core and extension; not needed for the core use cases yet |
+| A. Fully separate | Separate topic(s), detail tables, rollup tables, and query surfaces per gateway | Exact per-gateway semantics. Independent evolution. No nullable mismatch | Cross-gateway comparisons require unions/joins. Duplicate MVs and schema changes. Dashboard logic branches per gateway |
+| B. Unified core (chosen) | One canonical event, one Kafka topic family, one detail table, shared rollup tables, `gateway_type` dimension | One query surface. Cross-gateway analytics. One retention/backfill model. Common dimensions | Missing fields are nullable/empty. You must add source-specific diagnostics carefully. Gateway differences must be explicit in dashboards |
+| C. Unified core + separate raw/extension | Unified analytics tables plus an optional per-gateway raw/extension table or archive | Keeps the query surface simple while preserving source-specific fidelity | More storage/pipelines. Possible data drift between core and extension. Not needed for the core use cases yet |
 
 ### 2.2 Decision and rationale
 
@@ -44,12 +45,12 @@ The main use cases are cross-gateway analytics and incident investigation:
 - "Which upstreams are failing, and with what error class?"
 
 A split model would make every one of those queries a union across tables with
-different schemas and would duplicate rollup definitions. A unified contract
-also makes the Kafka topic and ClickHouse ingestion path simpler: there is one
-schema version, one consumer group, one set of MVs, and one retention/backfill
-policy.
+different schemas. It would also duplicate rollup definitions. A unified
+contract also makes the Kafka topic and ClickHouse ingestion path simpler.
+There is one schema version, one consumer group, one set of MVs, and one
+retention/backfill policy.
 
-The unified model is appropriate only if missing data is treated honestly:
+The unified model is appropriate only if you treat missing data honestly:
 
 - Kong timing is `NULL`, not `0`.
 - Coverage counters show what percentage of requests actually reported duration,
@@ -63,27 +64,26 @@ The unified model is appropriate only if missing data is treated honestly:
   (`gateway-type`), maps fields, validates ranges, and sends parse failures to a
   DLQ.
 - **Field availability.** Envoy `response_flags` and `response_code_details`
-  exist for Kgateway; Kong combined provides neither. Kong route/service/request
-  ID and timings require structured logging or a custom format.
+  exist for Kgateway. Kong combined provides neither. Kong route, service,
+  request ID, and timings require structured logging or a custom format.
 - **Source format identity.** The current schema records `gateway_type` and
-  `schema_version`. A future schema should add `log_format` and `parser_version`
-  so Kong combined and structured JSON records are distinguishable without
-  guesswork (see open items below).
-- **Optional raw archive.** If a use case needs the original line or fields that
-  are intentionally not modeled, put that in an object-storage archive or a
-  separate versioned table. Do not weaken the analytical contract for
-  one-off fields.
+  `schema_version`. A future schema should add `log_format` and
+  `parser_version`. These fields distinguish Kong combined records from
+  structured JSON records without guesswork (see open items below).
+- **Optional raw archive.** Some fields are intentionally not modeled. If a use
+  case needs the original line or those fields, put that in an external archive
+  or a separate versioned table. Do not weaken the analytical contract
+  for one-off fields.
 
 ### 2.4 When to revisit
 
 Reconsider the unified model if:
 
-- one gateway needs an incompatible lifecycle or tenant isolation model;
-- gateway-specific compliance rules require separate retention or access;
+- one gateway needs an incompatible lifecycle or tenant isolation model.
+- gateway-specific compliance rules require separate retention or access.
 - source-specific queries become the dominant workload and nullable fields make
-  them error-prone;
-- a per-gateway stream processing stage is needed for exact deduplication or
-  enrichment.
+  them error-prone.
+- exact deduplication or enrichment needs a per-gateway stream processing stage.
 
 Any move to separate tables is a schema/DDL migration, not a documentation
 change.
@@ -97,14 +97,14 @@ change.
 | event time | `start_time` | `$time_local` | parsed to UTC |
 | method/path/protocol | yes | from `$request` | path query string stripped |
 | status | `response_code` | `status` | validated to 100-599 |
-| bytes sent | `bytes_sent` | `body_bytes_sent` | body bytes; comparable in intent |
+| bytes sent | `bytes_sent` | `body_bytes_sent` | body bytes, comparable in intent |
 | bytes received | `bytes_received` | **no** | Kong `NULL` |
 | total duration | `total_duration` (ms) | **no** | Kong `NULL` unless enriched |
 | upstream duration | `resp_backend_service_time` | **no** | Kong `NULL` unless enriched |
 | upstream error classification | `response_flags`, optional `response_code_details` | **no** | Kong empty unless enriched |
-| client IP | no downstream address in supplied format; XFF exists | `remote_addr` | add Envoy downstream operator; otherwise XFF fallback is explicitly untrusted |
-| route | not in supplied format; optional `%ROUTE_NAME%` | **no** | add operator / structured Kong |
-| backend service | `backendCluster` | **no** | Kgateway populated; Kong empty unless enriched |
+| client IP | no downstream address in supplied format. XFF exists | `remote_addr` | add Envoy downstream operator. Otherwise treat XFF fallback as explicitly untrusted |
+| route | not in supplied format. Optional `%ROUTE_NAME%` | **no** | add operator / structured Kong |
+| backend service | `backendCluster` | **no** | Kgateway populated. Kong empty unless enriched |
 | request ID | `X-Request-ID` | **no** | Kong empty unless enriched |
 
 ### Kgateway mapping
@@ -113,21 +113,21 @@ The reference Vector profile maps:
 
 | Kgateway JSON key | Canonical field | Notes |
 |---|---|---|
-| `start_time` | `event_time` | RFC3339/UTC; parsed with timestamp format |
+| `start_time` | `event_time` | RFC3339/UTC. Parsed with timestamp format |
 | `method` | `method` | |
-| `path` | `path` | split at `?`; query string dropped |
+| `path` | `path` | split at `?`. Query string dropped |
 | `protocol` | `protocol` | |
-| `response_code` | `status` | 100-599; invalid records go to DLQ |
+| `response_code` | `status` | 100-599. Invalid records go to DLQ |
 | `bytes_sent` | `bytes_sent` | |
 | `bytes_received` | `bytes_received` | nullable |
 | `total_duration` | `duration_ms` | milliseconds |
-| `resp_backend_service_time` | `upstream_ms` | nullable; missing/`-` -> `NULL` |
+| `resp_backend_service_time` | `upstream_ms` | nullable. Missing/`-` -> `NULL` |
 | `response_flags` | `response_flags` | `-` -> empty |
 | `bytes_received`, `req_x_forwarded_for`, `user_agent`, `request_id`, `authority` | corresponding fields | XFF retained for diagnostics |
-| `backendCluster` | `service` and `upstream_cluster` | raw Envoy cluster name; normalize if needed |
+| `backendCluster` | `service` and `upstream_cluster` | raw Envoy cluster name. Normalize if needed |
 | `backendHost` | `upstream_host` | actual peer |
 | optional `route_name` | `route` | recommended addition |
-| optional `downstream_remote_address` | `client_ip` | recommended addition; otherwise XFF fallback |
+| optional `downstream_remote_address` | `client_ip` | recommended addition. Otherwise XFF fallback |
 | optional `response_code_details` | `response_code_details` | recommended addition |
 
 Recommended additions to the Kgateway JSON format:
@@ -139,7 +139,7 @@ response_code_details: "%RESPONSE_CODE_DETAILS%"
 ```
 
 If the downstream address is absent, the parser falls back to the first XFF
-value and marks `client_ip_source = xff_first`. That value must not be treated as
+value and marks `client_ip_source = xff_first`. Do not treat that value as
 authoritative for abuse blocking without a trusted-proxy model.
 
 ### Kong mapping
@@ -153,28 +153,28 @@ $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$
 
 Mapped fields:
 
-- peer address -> `client_ip` / `client_ip_source = remote_addr`;
-- request line -> `method`, `path` (query stripped), `protocol`;
-- status -> `status`; body bytes -> `bytes_sent`;
-- referer and user agent -> canonical fields; `-` becomes empty;
-- optional XFF -> `x_forwarded_for`;
+- peer address -> `client_ip` / `client_ip_source = remote_addr`.
+- request line -> `method`, `path` (query stripped), `protocol`.
+- status -> `status`. body bytes -> `bytes_sent`.
+- referer and user agent -> canonical fields. `-` becomes empty.
+- optional XFF -> `x_forwarded_for`.
 - total duration, upstream duration, bytes received, route, service, request ID,
   authority, response flags, and response-code details -> absent/`NULL`/empty.
 
 ### Structured Kong target (not implemented in the reference parser)
 
-The parity path is structured Kong logging, for example a Kong `file-log` or
+The parity path uses structured Kong logging, for example a Kong `file-log` or
 `http-log` JSON plugin, or OpenTelemetry logging depending on edition/version.
 The target profile should map:
 
-- request/upstream latency into `duration_ms` / `upstream_ms`;
-- route and service identity into `route` / `service`;
-- request ID into `request_id`;
+- request/upstream latency into `duration_ms` / `upstream_ms`.
+- route and service identity into `route` / `service`.
+- request ID into `request_id`.
 - request length into `bytes_received` (and document whether it includes
-  headers);
+  headers).
 - upstream status/address/failure details into fields that have equivalent
-  semantics;
-- authority/Host into `authority`;
+  semantics.
+- authority/Host into `authority`.
 - optional trusted client address info into `client_ip` with an explicit source.
 
 A structured profile needs a new schema version and a `log_format` /
@@ -183,13 +183,13 @@ fallback, not a parity source.
 
 ### Escaping and field caps
 
-- Vector strips query strings from `path` and, since the review fix, from
-  `referer` (query and fragment).
+- Vector strips query strings from `path` and from `referer` (query and
+  fragment).
 - The current Kong regex does not unescape escaped characters in user agent or
   referer beyond what the regex captures. Structured logging is the preferred
-  fix; this is a known limitation.
-- Unbounded attacker-influenced strings are capped in Vector before Kafka. The
-  caps are documented in [04-vector-configuration.md](04-vector-configuration.md).
+  alternative. This is a known limitation.
+- Vector caps unbounded attacker-influenced strings before Kafka.
+  [04-vector-configuration.md](04-vector-configuration.md) documents the caps.
 
 ## 4. Canonical event contract
 
@@ -198,38 +198,40 @@ schema version is `1`.
 
 | Group | Fields | Purpose / notes |
 |---|---|---|
-| Identity/time | `event_id`, `event_time`, `ingest_time`, `schema_version` | `event_id` is UUIDv7 from Vector; `event_time` is gateway time in UTC; `ingest_time` is set by the ClickHouse MV |
-| Deployment identity | `cluster`, `region`, `environment`, `gateway_name`, `namespace`, `gateway_type` | Must be populated by deployment configuration/labels; `gateway_type` is `kgateway` or `kong` |
-| Runtime identity | `pod_name`, `pod_uid`, `container` | Investigation/diagnostics; not rollup dimensions |
-| Routing/HTTP | `route`, `service`, `method`, `authority`, `path`, `protocol`, `status`, `bytes_sent`, `bytes_received`, `duration_ms`, `upstream_ms`, `response_flags`, `response_code_details` | `bytes_received`, `duration_ms`, `upstream_ms` nullable; path query-stripped |
-| Diagnostics | `request_id`, `user_agent`, `referer`, `client_ip`, `client_ip_source`, `x_forwarded_for`, `upstream_cluster`, `upstream_host` | Client IP nullable; XFF retained; referer query-stripped |
+| Identity/time | `event_id`, `event_time`, `ingest_time`, `schema_version` | `event_id` is UUIDv7 from Vector. `event_time` is gateway time in UTC. The ClickHouse MV sets `ingest_time` |
+| Deployment identity | `cluster`, `region`, `environment`, `gateway_name`, `namespace`, `gateway_type` | Deployment configuration/labels must populate these fields. `gateway_type` is `kgateway` or `kong` |
+| Runtime identity | `pod_name`, `pod_uid`, `container` | Investigation/diagnostics. Not rollup dimensions |
+| Routing/HTTP | `route`, `service`, `method`, `authority`, `path`, `protocol`, `status`, `bytes_sent`, `bytes_received`, `duration_ms`, `upstream_ms`, `response_flags`, `response_code_details` | `bytes_received`, `duration_ms`, `upstream_ms` nullable. Path query-stripped |
+| Diagnostics | `request_id`, `user_agent`, `referer`, `client_ip`, `client_ip_source`, `x_forwarded_for`, `upstream_cluster`, `upstream_host` | Client IP nullable. XFF retained. Referer query-stripped |
 
 Key semantics:
 
 - **Durations** are milliseconds. Kong combined records are `NULL`, not zero.
-- **`bytes_sent`** is the gateway's body-bytes-sent metric in both profiles. If
+- **`bytes_sent`** is the gateway's body-bytes-sent value in both profiles. If
   Kong enrichment uses `$request_length` for `bytes_received`, it includes
-  request line/headers and is not strictly comparable to Envoy body bytes;
-  document and label the metric before comparing.
-- **`service`** is populated from Envoy `backendCluster` for Kgateway; it is
+  request line/headers. It is not strictly comparable to Envoy body bytes.
+  Document and label the value before comparing.
+- **`service`** takes the Envoy `backendCluster` value for Kgateway. It is
   empty for current Kong combined logs. Normalize the cluster name in Vector if
   your dashboards need clean service names.
 - **`route`** is empty unless `%ROUTE_NAME%` (Kgateway) or structured Kong
   metadata is present.
 - **`client_ip_source`** records provenance: `remote_addr`, `xff_first`, or
   `unknown`. All records with `xff_first` need an explicit trust decision before
-  being used for abuse controls.
+  you use them for abuse controls.
 - **`authority`** is not populated for Kong combined logs (Host is not a
-  standard combined field) and is not a rollup dimension. It is stored as a
-  plain string because it is untrusted/high-cardinality.
+  standard combined field) and is not a rollup dimension. The schema stores the
+  field as a plain string because the value is untrusted and has high
+  cardinality.
 - **No dynamic JSON or map column.** Unknown fields require a deliberate schema
   version and migration.
 - **No request/response bodies, cookies, auth headers, or query strings.**
-  Referer query/fragment stripping is implemented in the reference Vector config.
+  The reference Vector config implements referer query/fragment stripping.
 
 ### Nullable vs empty
 
-Nullable is reserved for measurements/metadata that can genuinely be absent:
+The schema reserves nullable columns for measurements/metadata that can
+genuinely be absent:
 
 - `bytes_received`
 - `duration_ms`
@@ -239,23 +241,28 @@ Nullable is reserved for measurements/metadata that can genuinely be absent:
 Strings that may be unavailable are empty strings (`route`, `service`,
 `request_id`, `response_flags`, `response_code_details`, `authority`, etc.).
 Do not replace missing latency with `0`. Do not use empty strings as a
-substitute for "gateway does not support this signal" in dashboards; use the
+substitute for "gateway does not support this signal" in dashboards. Use the
 coverage counters.
 
-## 5. Storage tiers and physical layout
+## 5. Storage layout
+
+Target deployment: ClickHouse 26.11.20.21, 3 nodes, 1 shard, 3 replicas, local
+disks only. Each node stores a full replica of all tables; local disks are the
+only storage.
 
 | Data | Engine | Partition | Default retention | Purpose |
 |---|---|---|---|---|
-| `http_events` detail | `ReplicatedReplacingMergeTree` | day | 30 days hot SSD, 90 days total (60 days S3 cold) | request investigation, path/client drilldown, coverage recovery |
+| `http_events` detail | `ReplicatedReplacingMergeTree` | day | 90 days on local disks | request investigation, path/client drilldown, coverage recovery |
 | `http_rollup_1m` | `ReplicatedAggregatingMergeTree` | day | 45 days | alerts, short-window dashboards, coverage/freshness |
 | `http_rollup_1h` | `ReplicatedAggregatingMergeTree` | month | 400 days | weekly/monthly trends, capacity, long-term history |
-| `http_events_ingest_errors` | `ReplicatedMergeTree` | day | 30 days | ClickHouse parse errors + raw message; restricted access |
+| `http_events_ingest_errors` | `ReplicatedMergeTree` | day | 30 days | ClickHouse parse errors + raw message. Restricted access |
 | `http_events_quarantine` | `ReplicatedMergeTree` | day | 30 days | Events with an unexpected `schema_version` |
 | Kafka source topic | broker topic | - | 7-14 days (deployment choice) | buffer and replay |
 
-The defaults mirror the idea of retaining detail for a bounded recent period
-while keeping long-term pre-aggregates. See the review response for the
-distinction between these defaults and compliance requirements.
+The defaults retain detail for a bounded recent period while keeping long-term
+pre-aggregates. The full 90-day detail data set is stored on local disks on each of
+the three nodes. Tune retention to local disk capacity and
+compliance requirements.
 
 ### Detail sort key and partitions
 
@@ -274,47 +281,50 @@ Why this order:
 - `event_time` precedes `route` so a service + time query can use the primary
   index without knowing the route.
 - `route` follows time. A route equality filter is a residual predicate inside a
-  known service/time window; a route-only time query (without service) is not a
+  known service/time window. A route-only time query (without service) is not a
   primary-key prefix.
 - `event_id` is present for best-effort ReplacingMergeTree deduplication.
 
-**`gateway_name` is intentionally not in the detail sort key.** The architecture
-review suggested adding it, but its own proposed key omitted it. Putting
+**`gateway_name` is intentionally not in the detail sort key.** Putting
 `gateway_name` before `event_time` would break the service + time prefix for
-queries that do not know the logical gateway; putting it after `event_time`
+queries that do not know the logical gateway. Putting it after `event_time`
 would not help filtering. The rollups include `gateway_name` as a dimension, and
 detail queries can still filter on it as a non-key column. Revisit this if query
-logs show that most detail access always scopes a gateway; changing the key
+logs show that most detail access always scopes a gateway. Changing the key
 requires a new table/version, because `ORDER BY` is immutable.
 
 **Route-only time queries are a deliberate limitation.** The current key
 prioritizes service + time because that is the access path used by the cookbook
 and the most common incident drilldown. A query that filters a route and a time
 window but not its service scans more of the service partitions. The intended
-workarounds are: include the known service in route detail queries, use the
-rollups for route trends, or add a projection/versioned table if route-only
-detail becomes a first-class requirement. The review records this trade-off
-rather than claiming the key serves every access path.
+workarounds are:
+
+- Include the known service in route detail queries.
+- Use the rollups for route trends.
+- Add a projection/versioned table if route-only detail becomes a first-class
+  requirement.
+
+This is a documented trade-off; the key does not serve every access path equally.
 
 **Existing tables do not migrate automatically.** `CREATE TABLE IF NOT EXISTS`
 does not change an existing `ORDER BY`, column type, or TTL. The DDL targets a
-fresh deployment; if an earlier table already exists, create a versioned table
+fresh deployment. If an earlier table already exists, create a versioned table
 or run an explicit migration. Do not assume rerunning the file applies the new
 key or type.
 
 `PARTITION BY toDate(event_time)` gives daily partitions. With 90 days of detail,
-that is a bounded number of partitions; the 1h rollup uses monthly partitions so
-400 days remains compact. All time expressions are UTC.
+that is a bounded number of partitions. The 1h rollup uses monthly partitions,
+so 400 days remains compact. All time expressions are UTC.
 
 TTL:
 
 ```sql
-TTL toDateTime(event_time) + INTERVAL 30 DAY TO VOLUME 'cold',
-    toDateTime(event_time) + INTERVAL 90 DAY DELETE
+TTL toDateTime(event_time) + INTERVAL 90 DAY DELETE
 ```
 
-Requires a `hot_cold` storage policy. If only local disks exist, remove the
-move-to-volume rule and adjust retention.
+All tables are local-disk only. Size each node for the full 90-day detail set,
+the rollups, and merge/index headroom; the three replicas each hold the complete
+data set.
 
 ### Rollup dimensions and states
 
@@ -328,17 +338,17 @@ Both rollups group by:
 They store:
 
 - additive counts and byte sums (`requests`, `bytes_sent`, `bytes_received`,
-  `bytes_received_requests`, latency/upstream counts);
+  `bytes_received_requests`, latency/upstream counts).
 - coverage counters (`route_present_requests`,
-  `request_id_present_requests`, `client_ip_present_requests`);
-- freshness maxima (`max_event_time`, `max_ingest_time`);
+  `request_id_present_requests`, `client_ip_present_requests`).
+- freshness maxima (`max_event_time`, `max_ingest_time`).
 - latency/upstream sums and quantile states
   (`quantiles(0.5, 0.95, 0.99)`).
 
 High-cardinality diagnostics (path, authority, user agent, referer, request ID,
 client IP) are not rollup dimensions. Client/IP use cases need a separate
-short-retention rollup if continuous top-talker monitoring is required; the
-core rollups do not provide it.
+short-retention rollup if you require continuous top-talker monitoring. The core
+rollups do not provide it.
 
 ### Materialized views, backfill, and duplicates
 
@@ -358,26 +368,25 @@ when replay duplicates are plausible.
 Duplicate behavior:
 
 - `ReplacingMergeTree` deduplicates only rows with the same sorting key within
-  the same partition/shard, at merge time.
-- Duplicates replayed to another shard are not removed globally.
-- Rollup MVs count every insert. A duplicate event is counted twice even if the
-  detail duplicate is later merged away. Rollups are not idempotent.
+  the same partition, at merge time.
+- Rollup MVs count every insert. They count a duplicate event twice even if a
+  later merge removes the detail duplicate. Rollups are not idempotent.
 - Do not use rollups for billing or legal counts.
 
 ### Query routing
 
-- Short/recent windows: start with `http_rollup_1m` (for example <=24-72 hours;
-  tune from measured scan cost).
+- Short/recent windows: start with `http_rollup_1m` (for example <=24-72 hours).
+  Tune from measured scan cost.
 - Longer windows: `http_rollup_1h` up to 400 days.
-- Ranges crossing the 1m retention boundary must use non-overlapping bounds; do
+- Ranges crossing the 1m retention boundary must use non-overlapping bounds. Do
   not sum both tables over the same buckets.
 - Detail: only with a bounded time range and selective deployment/service
   filters. Global time-only detail scans are deliberately not the primary path.
 - Request lookup: include known `gateway_type`/`namespace`/`service` filters so
-  `event_time` is the next key prefix, plus the `request_id` bloom filter. If a
-  global request-ID lookup (without deployment/service context) is a
-  first-class requirement, add a time-first projection or a dedicated lookup
-  table after measuring query logs; do not rely on the bloom filter alone.
+  `event_time` is the next key prefix. Also include the `request_id` bloom
+  filter. First measure query logs. If a global request-ID lookup (without
+  deployment/service context) is a first-class requirement, add a time-first
+  projection or a dedicated lookup table. Do not rely on the bloom filter alone.
 
 ## 6. Common use cases and query patterns
 
@@ -385,20 +394,18 @@ Duplicate behavior:
 |---|---|---|
 | Are 5xx errors rising? | 1m rollup by deployment/gateway/service/route/status | use minimum request volume |
 | Which routes are worst? | 1h rollup with error rate and latency quantiles | filter cluster/environment |
-| Is this a timeout, no-healthy-upstream, or connect failure? | response flags/status in 1m rollup or detail | Kgateway only until Kong is enriched |
-| Is latency gateway or upstream? | compare duration and upstream duration | Kgateway only until Kong is enriched |
-| Which request failed? | detail by `request_id` with deployment/time filters | bounded window; bloom index |
+| Is this a timeout, no-healthy-upstream, or connect failure? | response flags/status in 1m rollup or detail | Kgateway only until Kong enrichment exists |
+| Is latency gateway or upstream? | compare duration and upstream duration | Kgateway only until Kong enrichment exists |
+| Which request failed? | detail by `request_id` with deployment/time filters | bounded window. Bloom index |
 | Which paths are failing? | detail by deployment + service + time, group by path | current key supports service + time |
-| Top clients / abuse | detail with bounded filters, or a dedicated client rollup | core rollups exclude IP; Kong combined lacks service |
+| Top clients / abuse | detail with bounded filters, or a dedicated client rollup | core rollups exclude IP. Kong combined lacks service |
 | Traffic/bandwidth trend | 1h rollup | long-term history |
 | Coverage/freshness | 1m rollup using coverage counters and maxima | avoid detail time-only scans |
 
 The executable queries are in [sql/02_queries.sql](../sql/02_queries.sql).
-Query 8 in that cookbook was corrected after review: the earlier version
-selected Kong records with a non-empty `service`, but Kong combined logs emit an
-empty service, so it returned no rows for the intended source. The current
-example uses Kgateway and documents the Kong limitation. A dedicated client
-rollup remains an open design option.
+Query 8 uses Kgateway records, whose `service` field is populated. Kong combined
+logs emit an empty service, so the example documents that limitation; a
+dedicated client rollup remains an open design option.
 
 ## 7. Data quality, evolution, and open items
 
@@ -407,22 +414,22 @@ rollup remains an open design option.
 - **Coverage counters** in the 1m/1h rollups show percentages for duration,
   upstream duration, bytes received, route, request ID, and client IP.
 - **Freshness maxima** (`max_event_time`, `max_ingest_time`) expose event-to-
-  ingest lag; `max(bucket)` gives a bucket-start staleness view.
+  ingest lag. `max(bucket)` gives a bucket-start staleness view.
 - **DLQ rate and reasons** expose parser/validation failures.
-- **`schema_version`** is enforced by the ingest MV: only version 1 enters the
-  detail/rollup path, and other versions are captured in
-  `http_events_quarantine`. ClickHouse parse failures are captured in
-  `http_events_ingest_errors` via Kafka stream error mode. The setup ordering of
+- **Schema version enforcement.** The ingest MV enforces `schema_version`:
+  only version 1 enters the detail/rollup path. The ingest MV captures other
+  versions in `http_events_quarantine`. Kafka stream error mode captures
+  ClickHouse parse failures in `http_events_ingest_errors`. The setup ordering of
   these MVs still needs staging validation.
 - **Row counts / parts** detect ingestion gaps and small-insert problems.
 
 ### Schema evolution
 
-- Add columns additively with defaults; never rename or repurpose an existing
+- Add columns additively with defaults. Never rename or repurpose an existing
   column.
 - Changing an MV definition is a new versioned table/MV plus backfill, not an
   in-place edit of a deployed definition.
-- Changing `ORDER BY` requires a new table/version; plan the key before
+- Changing `ORDER BY` requires a new table/version. Plan the key before
   production data exists. Remember that `CREATE TABLE IF NOT EXISTS` will not
   migrate an existing table.
 - Planned fields for distinguishing source profiles: `log_format` and
@@ -432,26 +439,25 @@ rollup remains an open design option.
 
 ### Open data questions
 
-1. What retention is required for raw/source logs versus aggregates? Compliance
-   may require an object-storage archive rather than a longer ClickHouse TTL.
+1. What retention do raw/source logs need compared with aggregates? Compliance
+   may require an external archive rather than a longer ClickHouse TTL.
 2. Is there a tenant or team dimension distinct from the gateway pod namespace?
    If yes, add a bounded dimension and row policies before onboarding shared
    gateways.
-3. Is continuous client/IP analysis required? If yes, add a short-retention
+3. Do you require continuous client/IP analysis? If yes, add a short-retention
    client rollup rather than scanning detail.
 4. Should `gateway_name` become part of the detail key? The current decision is
-   no; validate against real query logs.
+   no. Validate against real query logs.
 5. Which Kong edition/version and logging mechanism can provide a structured
    profile? That determines when Kong parity is possible.
 6. Do existing v1 tables need migration to the current key, types, and MVs?
-   Versioned tables or an explicit migration plan are required; rerunning DDL
-   with `IF NOT EXISTS` is not sufficient.
+   You need versioned tables or an explicit migration plan. Rerunning DDL with
+   `IF NOT EXISTS` is not sufficient.
 
 ## Related documents
 
 - [Architecture overview](01-architecture.md)
 - [ClickHouse configuration](03-clickhouse-configuration.md)
 - [Vector configuration](04-vector-configuration.md)
-- [Review response](05-review-response.md)
 - [ClickHouse schema](../sql/01_schema.sql)
 - [Query cookbook](../sql/02_queries.sql)

@@ -1,14 +1,15 @@
 -- Gateway API HTTP analytics: ClickHouse schema (v1.1)
 --
+-- Target deployment: ClickHouse 26.11.20.21, 3 nodes, 1 shard, 3 replicas,
+-- local disks only.
+--
 -- Placeholders / prerequisites
 --   1. ClickHouse cluster macros: {cluster}, {shard}, {replica}.
 --   2. Cluster name used by Distributed tables is the same {cluster} macro.
 --      The cluster must have internal_replication = true.
 --   3. Keeper/ZooKeeper is available for the Replicated* engines.
---   4. A storage policy named 'hot_cold' exists on every node:
---        hot  -> local NVMe/SSD
---        cold -> S3 (or another object store) disk
---      Only the detail table uses the cold volume. Rollups stay on local disks.
+--   4. All nodes use local NVMe/SSD. Each of the 3 replicas stores the full data
+--      set. Size local disks for the retention below plus merge/index headroom.
 --   5. Kafka broker/TLS/SASL settings below are examples. Replace before running.
 --   6. All time expressions assume UTC. Run ClickHouse with server timezone UTC,
 --      or pass explicit timezones to toDate()/bucket expressions.
@@ -22,8 +23,8 @@
 --      relying on this file to change an existing ORDER BY, type, or TTL.
 --
 -- For a single-node development cluster, replace ON CLUSTER '{cluster}' with
--- nothing, Replicated*MergeTree with MergeTree, and remove the storage_policy /
--- TO VOLUME parts. The table and query shapes stay the same.
+-- nothing and Replicated*MergeTree with the local MergeTree equivalents. The
+-- table and query shapes stay the same.
 
 CREATE DATABASE IF NOT EXISTS gateway_analytics ON CLUSTER '{cluster}';
 
@@ -102,9 +103,8 @@ ENGINE = ReplicatedReplacingMergeTree(
 -- event_time is DateTime64(3, 'UTC'), so date partition/TTL conversions use UTC.
 PARTITION BY toDate(event_time)
 ORDER BY (cluster, environment, gateway_type, namespace, service, event_time, route, event_id)
-TTL toDateTime(event_time) + INTERVAL 30 DAY TO VOLUME 'cold',
-    toDateTime(event_time) + INTERVAL 90 DAY DELETE
-SETTINGS index_granularity = 8192, storage_policy = 'hot_cold';
+TTL toDateTime(event_time) + INTERVAL 90 DAY DELETE
+SETTINGS index_granularity = 8192;
 
 -- ---------------------------------------------------------------------------
 -- 2. Kafka source table and ingest materialized view
@@ -127,12 +127,12 @@ SETTINGS index_granularity = 8192, storage_policy = 'hot_cold';
 -- accepts only error-free rows with schema_version = 1; other versions go to
 -- http_events_quarantine.
 --
--- Kafka starts consuming as soon as the first MV is attached. The main MV is
--- created first so valid rows are not lost during setup. A record that fails
--- before the error/quarantine MVs are attached can be dropped, so create those
--- immediately (and stop the Kafka table while creating MVs on ClickHouse
--- versions that support SYSTEM STOP/START for Kafka tables). Test this on
--- staging before production.
+-- ClickHouse 26.11.20.21 supports SYSTEM STOP/START for Kafka tables. For a
+-- fresh deployment, stop the Kafka table on each node, create all three ingest
+-- MVs, then start it. If this file is run without that step, the main MV is
+-- created first so valid rows are not lost during setup; a record that fails
+-- before the error/quarantine MVs exist can be dropped. Test the chosen setup
+-- order on staging before production.
 CREATE TABLE IF NOT EXISTS gateway_analytics.http_events_kafka ON CLUSTER '{cluster}'
 (
     event_id              UUID,
